@@ -231,7 +231,7 @@ def _nome_execucao() -> str:
     task_runner=ThreadPoolTaskRunner(max_workers=16),
 )
 def coleta_climatica(
-    caminho_carteira: str = "data/carteira.csv",
+    caminho_carteira: str = "carteira.csv",
     data_referencia: str | None = None,
     limiar_temperatura_c: float = LIMIAR_DIFERENCA_TEMPERATURA_C,
     limiar_falha: float = LIMIAR_FALHA_MUNICIPIOS,

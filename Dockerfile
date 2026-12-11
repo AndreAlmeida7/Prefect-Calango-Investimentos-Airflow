@@ -9,7 +9,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY calango_agro ./calango_agro
 COPY flows ./flows
 COPY scripts ./scripts
-COPY data ./data
+COPY carteira.csv .
 COPY prefect.yaml .
 
 ENV PYTHONPATH=/opt/prefect/calango \

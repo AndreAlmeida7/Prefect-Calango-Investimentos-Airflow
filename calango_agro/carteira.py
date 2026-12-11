@@ -43,6 +43,8 @@ def _campo_canonico(cabecalho: str) -> str | None:
         return "latitude"
     if s.startswith(("lon", "lng")):
         return "longitude"
+    if s in {"uf", "estado"}:
+        return "uf"
     if "cultura" in s:
         return "cultura"
     if "limite" in s:
@@ -96,6 +98,7 @@ def ler_carteira(conteudo: bytes) -> list[dict]:
         municipio = linha["municipio"]
         if not municipio:
             raise CarteiraInvalida(f"linha {n}: município vazio")
+        uf = linha.get("uf", "").upper()
         lat = _decimal(linha["latitude"], "latitude", n)
         lon = _decimal(linha["longitude"], "longitude", n)
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
@@ -110,7 +113,9 @@ def ler_carteira(conteudo: bytes) -> list[dict]:
             {
                 "apolice_id": apolice_id,
                 "municipio": municipio,
-                "municipio_id": slug(municipio),
+                "uf": uf,
+                # UF na chave: o mesmo nome de município existe em estados diferentes
+                "municipio_id": slug(f"{municipio} {uf}"),
                 "latitude": float(lat),
                 "longitude": float(lon),
                 "cultura": linha.get("cultura", ""),
@@ -134,6 +139,7 @@ def municipios_unicos(apolices: list[dict]) -> list[dict]:
             {
                 "municipio_id": a["municipio_id"],
                 "nome": a["municipio"],
+                "uf": a["uf"],
                 "latitude": a["latitude"],
                 "longitude": a["longitude"],
                 "apolices": [],

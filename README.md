@@ -107,10 +107,11 @@ Depois de alterar o código: `docker compose up -d --build worker` e `docker com
 
 ## Carteira
 
-`data/carteira.csv` é um **exemplo** (40 apólices em 20 municípios de MG). Substitua pelo
-arquivo fornecido. O leitor reconhece os cabeçalhos por palavra-chave (município, lat, lon,
-cultura, limite, valor, fator, apólice), aceita `,` ou `;` e números no formato brasileiro.
-Sem coluna de apólice, gera `AP-00001...`.
+A pipeline usa o `carteira.csv` fornecido, na raiz do projeto: 40 apólices em 20 municípios
+de MG. O arquivo vai para dentro da imagem dos workers, e o deployment o lê pelo parâmetro
+`caminho_carteira` (padrão `carteira.csv`). A cada coleta, uma cópia do arquivo e o hash
+SHA-256 dele são gravados junto com o resultado do dia. Cada município é identificado por
+município + UF.
 
 ## Testes
 

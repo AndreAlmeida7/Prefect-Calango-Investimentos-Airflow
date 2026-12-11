@@ -20,7 +20,7 @@ deployments:
       name: calango-pool
     concurrency_limit: 1        # nunca duas coletas simultâneas
     parameters:
-      caminho_carteira: data/carteira.csv
+      caminho_carteira: carteira.csv
     schedules:
       - cron: "0 6 * * *"
         timezone: America/Sao_Paulo

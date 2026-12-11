@@ -14,7 +14,7 @@ from calango_agro import armazenamento, clientes
 from calango_agro.config import TZ
 
 RAIZ = Path(__file__).resolve().parents[1]
-CARTEIRA = str(RAIZ / "data" / "carteira.csv")
+CARTEIRA = str(RAIZ / "carteira.csv")
 CHAVE = "owm-chave-de-teste-NAO-PODE-VAZAR"
 
 
@@ -98,8 +98,8 @@ def _sem_chave_nos_logs(flow_run_id: str) -> None:
     assert not [log.message for log in logs if CHAVE in log.message]
 
 
-LAT = {  # latitudes da carteira de exemplo
-    "uberaba": -19.7472, "uberlandia": -18.9186, "unai": -16.3592, "paracatu": -17.2219,
+LAT = {  # latitudes da carteira.csv fornecida
+    "uberaba": -19.7472, "uberlandia": -18.9186, "unai": -16.3575, "paracatu": -17.2219,
     "montes_claros": -16.735, "janauba": -15.8025, "varginha": -21.5514, "lavras": -21.2453,
 }
 
@@ -128,10 +128,10 @@ def test_coleta_com_sucesso_e_indenizacao(blocos, coleta_sem_espera, monkeypatch
     assert CHAVE not in texto
     doc = json.loads(texto)
     status = {m["municipio_id"]: m["status"] for m in doc["municipios"]}
-    assert status["uberlandia"] == "suspeito"
-    assert status["unai"] == "falha" and status["paracatu"] == "falha"
+    assert status["uberlandia_mg"] == "suspeito"
+    assert status["unai_mg"] == "falha" and status["paracatu_mg"] == "falha"
     assert (blocos / f"coleta/dt={data_ref}/execucoes/{doc['flow_run_id']}/coleta.json").exists()
-    assert "HTTP 503" in next(m["motivo"] for m in doc["municipios"] if m["municipio_id"] == "unai")
+    assert "HTTP 503" in next(m["motivo"] for m in doc["municipios"] if m["municipio_id"] == "unai_mg")
     _sem_chave_nos_logs(doc["flow_run_id"])
 
     # Indenização: recebe só a data (como o trigger faria)
@@ -142,9 +142,10 @@ def test_coleta_com_sucesso_e_indenizacao(blocos, coleta_sem_espera, monkeypatch
     por_mun = {}
     for d in decisoes["decisoes"]:
         por_mun.setdefault(d["municipio_id"], set()).add(d["decisao"])
-    assert por_mun["uberaba"] == {"indenizacao"}
-    assert por_mun["uberlandia"] == {"conferencia_manual"}
-    assert por_mun["unai"] == por_mun["paracatu"] == {"conferencia_manual"}
+    assert por_mun["uberaba_mg"] == {"indenizacao"}
+    assert por_mun["uberlandia_mg"] == {"conferencia_manual"}
+    assert por_mun["unai_mg"] == por_mun["paracatu_mg"] == {"conferencia_manual"}
+    assert por_mun["montes_claros_mg"] == {"alerta", "sem_acao"}  # limites 185 e 150
     assert r["conferencia_manual"] == 6  # 3 municípios x 2 apólices
     assert decisoes["coleta_flow_run_id"] == doc["flow_run_id"]
     assert (blocos / f"indenizacao/dt={data_ref}/decisoes.csv").exists()
@@ -152,7 +153,7 @@ def test_coleta_com_sucesso_e_indenizacao(blocos, coleta_sem_espera, monkeypatch
     # Montes Claros: 200 mm; alerta só para apólices com limite >= 200/1,2 (~166,7)
     apolices = {a["apolice_id"]: a for a in doc["carteira"]["apolices"]}
     for d in decisoes["decisoes"]:
-        if d["municipio_id"] == "montes_claros":
+        if d["municipio_id"] == "montes_claros_mg":
             limite = float(apolices[d["apolice_id"]]["limite_chuva_mm"])
             esperado = "alerta" if limite <= 200 <= 1.2 * limite else "sem_acao"
             assert d["decisao"] == esperado

@@ -11,12 +11,15 @@ RAIZ = Path(__file__).resolve().parents[1]
 CHAVE = "chave-super-secreta-123"
 
 
-def test_carteira_exemplo_um_registro_por_municipio():
-    apolices = ler_carteira((RAIZ / "data" / "carteira.csv").read_bytes())
+def test_carteira_fornecida_um_registro_por_municipio():
+    apolices = ler_carteira((RAIZ / "carteira.csv").read_bytes())
     municipios = municipios_unicos(apolices)
     assert len(apolices) == 40
     assert len(municipios) == 20
     assert sum(len(m["apolices"]) for m in municipios) == 40
+    assert all(len(m["apolices"]) == 2 for m in municipios)
+    assert {a["uf"] for a in apolices} == {"MG"}
+    assert apolices[0]["apolice_id"] == "AGR-0001" and apolices[0]["fator_indenizacao"] == "0.4"
 
 
 def test_carteira_aceita_cabecalho_em_portugues_e_ponto_e_virgula():
@@ -25,7 +28,7 @@ def test_carteira_aceita_cabecalho_em_portugues_e_ponto_e_virgula():
         "Lavras;-21,2453;-44,9997;café;150;1.200.000,50;0,5\n"
     ).encode()
     [a] = ler_carteira(csv)
-    assert a["municipio_id"] == "lavras"
+    assert a["municipio_id"] == "lavras"  # sem coluna UF
     assert a["valor_segurado"] == "1200000.50"
     assert a["fator_indenizacao"] == "0.5"
 
