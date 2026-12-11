@@ -1,0 +1,4 @@
+# prefect já vem na imagem base (3.7.6); fixado para o pip não trocá-lo
+prefect==3.7.6
+prefect-aws==0.7.11
+requests>=2.32,<3

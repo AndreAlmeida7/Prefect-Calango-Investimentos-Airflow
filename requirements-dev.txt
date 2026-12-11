@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8
+# O prefect 3.7.6 usa Body(min_items=...), removido nas versões recentes do FastAPI
+fastapi<0.120

@@ -1,0 +1,49 @@
+# Deployments da Calango Agro (Prefect 3.7.6)
+# Registro: docker compose run --rm setup   (ver README)
+name: calango-agro
+prefect-version: 3.7.6
+
+# O código dos flows vai dentro da imagem dos workers: nada a construir/enviar,
+# o worker só precisa entrar no diretório onde a imagem copiou o projeto.
+build: null
+push: null
+pull:
+  - prefect.deployments.steps.set_working_directory:
+      directory: /opt/prefect/calango
+
+deployments:
+  - name: coleta-diaria
+    description: Coleta climática diária (Open-Meteo + OpenWeatherMap) por município da carteira.
+    entrypoint: flows/coleta.py:coleta_climatica
+    tags: [calango-agro, coleta]
+    work_pool:
+      name: calango-pool
+    concurrency_limit: 1        # nunca duas coletas simultâneas
+    parameters:
+      caminho_carteira: data/carteira.csv
+    schedules:
+      - cron: "0 6 * * *"
+        timezone: America/Sao_Paulo
+        active: true
+
+  - name: indenizacao-diaria
+    description: Calcula indenizações, alertas e conferência manual a partir da coleta oficial do dia.
+    entrypoint: flows/indenizacao.py:indenizacao_diaria
+    tags: [calango-agro, indenizacao]
+    work_pool:
+      name: calango-pool
+    concurrency_limit: 1
+    # Sem schedules: disparada apenas pelo evento que a coleta emite ao terminar
+    # com sucesso. O único dado que trafega é a data de referência.
+    triggers:
+      - type: event
+        enabled: true
+        match:
+          prefect.resource.id: calango.agro.coleta.*
+        expect:
+          - calango.agro.coleta.concluida
+        posture: Reactive
+        threshold: 1
+        within: 0
+        parameters:
+          data_referencia: "{{ event.payload.data_referencia }}"

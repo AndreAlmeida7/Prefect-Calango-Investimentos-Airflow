@@ -1,0 +1,116 @@
+# Calango Agro — Prefect 3.7.6 server + Postgres, MinIO (armazenamento de
+# auditoria compartilhado) e workers num work pool process.
+#
+#   cp .env.example .env            # ajuste as senhas
+#   docker compose up -d --build
+#   docker compose run --rm setup   # blocos, rate limit, work pool e deployments
+
+name: calango-agro
+
+x-prefect-env: &prefect-env
+  PREFECT_API_URL: http://prefect-server:4200/api
+  PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+  PREFECT_LOGGING_LEVEL: INFO
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: prefect
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d prefect"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  prefect-server:
+    image: prefecthq/prefect:3.7.6-python3.12
+    restart: unless-stopped
+    command: prefect server start --host 0.0.0.0
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/prefect
+      PREFECT_UI_API_URL: http://localhost:4200/api
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    ports:
+      - "4200:4200"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4200/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "9000:9000"   # API S3
+      - "9001:9001"   # console
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio-init:
+    # Cria o bucket com versionamento: reprocessar um dia não apaga a versão anterior
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    entrypoint: >
+      sh -c "mc alias set local http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD &&
+             mc mb --ignore-existing local/calango-agro &&
+             mc version enable local/calango-agro"
+    restart: "no"
+
+  worker:
+    build: .
+    image: calango-agro-worker:latest
+    restart: unless-stopped
+    command: prefect worker start --pool calango-pool --type process
+    environment:
+      <<: *prefect-env
+    depends_on:
+      prefect-server:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    deploy:
+      replicas: 2   # coleta e indenização podem rodar em containers diferentes
+
+  setup:
+    # Execução avulsa: docker compose run --rm setup
+    build: .
+    image: calango-agro-worker:latest
+    profiles: ["setup"]
+    command: sh -c "python scripts/setup_prefect.py && prefect --no-prompt deploy --all"
+    environment:
+      <<: *prefect-env
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      # Opcional: export OWM_API_KEY=... no shell; se vazio, o script pergunta
+      OWM_API_KEY: ${OWM_API_KEY:-}
+    depends_on:
+      prefect-server:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  minio-data:
