@@ -69,6 +69,29 @@ def _tabela(decisoes: list[dict], tipo: str) -> list[dict]:
     return [{c: d[c] for c in COLUNAS_TABELA} for d in decisoes if d["decisao"] == tipo]
 
 
+def _logar_decisoes(logger, data_ref: str, decisoes: list[dict]) -> None:
+    """Uma linha por apólice relevante: é o que o financeiro e a auditoria leem."""
+    por_tipo = {t: [d for d in decisoes if d["decisao"] == t] for t in (INDENIZACAO, ALERTA, CONFERENCIA_MANUAL)}
+
+    logger.info("== Indenizações %s: %d ==", data_ref, len(por_tipo[INDENIZACAO]))
+    for d in por_tipo[INDENIZACAO]:
+        logger.info(
+            "INDENIZAÇÃO %s | %s | %s | chuva 30d %.1f mm < limite %s mm | R$ %s x %s = R$ %s",
+            d["apolice_id"], d["municipio"], d["cultura"], d["chuva_30d_mm"], d["limite_chuva_mm"],
+            d["valor_segurado"], d["fator_indenizacao"], d["valor_indenizacao"],
+        )
+    logger.info("== Alertas %s: %d ==", data_ref, len(por_tipo[ALERTA]))
+    for d in por_tipo[ALERTA]:
+        logger.warning(
+            "ALERTA %s | %s | %s | chuva 30d %.1f mm (limite %s mm) | previsão 7d %.1f mm",
+            d["apolice_id"], d["municipio"], d["cultura"], d["chuva_30d_mm"], d["limite_chuva_mm"],
+            d["previsao_7d_mm"],
+        )
+    logger.info("== Conferência manual %s: %d ==", data_ref, len(por_tipo[CONFERENCIA_MANUAL]))
+    for d in por_tipo[CONFERENCIA_MANUAL]:
+        logger.warning("CONFERÊNCIA MANUAL %s | %s | %s", d["apolice_id"], d["municipio"], d["motivo"])
+
+
 def _artefatos(documento: dict) -> None:
     data_ref, decisoes, r = documento["data_referencia"], documento["decisoes"], documento["resumo"]
     for tipo, chave in (
@@ -133,6 +156,7 @@ def indenizacao_diaria(
         "decisoes": decisoes,
     }
 
+    _logar_decisoes(logger, data_ref, decisoes)
     gravados = persistir_decisoes(documento)
     logger.info("Decisões gravadas em: %s", gravados)
     logger.info("Resumo %s: %s", data_ref, documento["resumo"])

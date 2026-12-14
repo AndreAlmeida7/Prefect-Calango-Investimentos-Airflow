@@ -1,139 +1,237 @@
 # Calango Agro — monitoramento climático no Prefect
 
-Pipeline do seguro paramétrico da Calango Agro: coleta diária de chuva e temperatura por
-município da carteira (Open-Meteo + OpenWeatherMap), conferência entre as fontes e cálculo
-de indenizações, alertas e lista de conferência manual.
+Pipeline do seguro paramétrico da Calango Agro. Todo dia ela coleta chuva e temperatura de
+cada município da carteira em duas fontes independentes (Open-Meteo e OpenWeatherMap),
+confere uma com a outra e calcula as indenizações, os alertas e a lista de conferência manual.
 
-## Arquitetura
+O pipeline substitui o script do piloto, que rodava no notebook de um analista. Ele foi
+desenhado para crescer de 20 para 400 municípios sem depender de uma única máquina.
 
-```
-                 06:00 America/Sao_Paulo
-                          │
-┌─────────────────────────▼──────────────────────────┐
-│ coleta-climatica  (deployment coleta-diaria)       │
-│  carregar-carteira ─► municípios únicos            │
-│  capturar-open-meteo.map(municípios)   ┐ paralelo, │
-│  capturar-openweathermap.map(municípios)┘ retries   │
-│  consolidar: ok | suspeito (>3 °C) | falha         │
-│  persistir-coleta ─► MinIO coleta/dt=AAAA-MM-DD/   │
-│  >20% falhas? ─► raise (Failed, sem evento)        │
-│  emit_event calango.agro.coleta.concluida          │
-│             payload {"data_referencia"}            │
-└─────────────────────────┬──────────────────────────┘
-                          │ trigger de deployment (automation)
-┌─────────────────────────▼──────────────────────────┐
-│ indenizacao-diaria (sem schedule)                  │
-│  carregar-coleta-oficial(data) ◄─ MinIO            │
-│  decidir-apolices: indenização | alerta |          │
-│                    conferência manual | sem ação   │
-│  persistir-decisoes ─► MinIO indenizacao/dt=.../   │
-└────────────────────────────────────────────────────┘
-```
-
-Infraestrutura (`docker-compose.yml`): Prefect server 3.7.6 + Postgres, MinIO
-(armazenamento S3 compartilhado, com versionamento) e 2 réplicas de worker num work pool
-`process`, com o código dos flows dentro da imagem.
-
-## Como cada requisito é atendido
-
-| Requisito | Implementação |
-|---|---|
-| Chuva 30 dias anteriores + previsão de hoje a +6 | `past_days=30`, `forecast_days=7`, `daily=precipitation_sum`, `timezone=America/Sao_Paulo`; separação por data (`< hoje` / `>= hoje`), validação de 30+7 dias sem nulos (`calango_agro/clientes.py`) |
-| Temperatura atual nas duas fontes | `current=temperature_2m` (Open-Meteo) e `main.temp` com `units=metric` (OWM) |
-| Paralelismo | `.map()` sobre os municípios com `ThreadPoolTaskRunner(max_workers=16)`, sem threads escritas à mão |
-| Um município, uma consulta | `municipios_unicos()` agrupa as apólices por município antes do fan-out |
-| Retries | `retries=3`, backoff `[5, 20, 60]s` com jitter; `retry_condition_fn` não insiste em 401/404 nem em dado inválido |
-| Suspeito > 3 °C | `regras.municipio_suspeito` (limiar estrito, parâmetro `limiar_temperatura_c`) |
-| Falha isolada / > 20% derruba | cada município tem suas tasks; falhas são registradas (log, `coleta.json`, artifact). `falhas/total > 0,20` ⇒ `ColetaComFalha` ⇒ flow `Failed` |
-| Indenização só após sucesso | o evento é o último passo da coleta e só é emitido se ela passou do teste de 20% e já gravou a versão oficial. Trigger declarado no `prefect.yaml` |
-| Pipelines não se chamam / dados pequenos | nada de `run_deployment`; trafega só `{"data_referencia": "AAAA-MM-DD"}` no payload do evento |
-| Indenização | `acumulado < limite` ⇒ `valor_segurado × fator` (Decimal, 2 casas) |
-| Alerta | `limite ≤ acumulado ≤ 1,2 × limite` e previsão 7d `< 5 mm` |
-| Conferência manual | município suspeito, com falha ou ausente ⇒ sem indenização e sem alerta |
-| Auditoria por data, acessível a qualquer worker | MinIO (bucket `calango-agro`, versionado) via bloco `S3Bucket`; ver layout abaixo |
-| Variables ≤ 5.000 caracteres | nenhum dado operacional passa por Variables; carteira e resultados ficam no armazenamento |
-| API key em Secret Block | `owm-api-key`, carregada dentro da task; nunca é parâmetro, nunca vai para logs ou arquivos |
-| `raise_for_status()` expõe a URL | não é usado: status checado manualmente; `ErroAPI` levantado **fora** do `except` (sem `__context__` com a URL); urllib3 travado em WARNING; corpo de erro redigido |
-| 06:00 America/Sao_Paulo | `schedules: cron "0 6 * * *", timezone America/Sao_Paulo` |
-| Indenização sem agendamento | deployment sem `schedules`, só `triggers` |
-| Rate limit OWM (free: 60/min) | global concurrency limit `openweathermap-api` com slot decay (50/min), via `rate_limit()` |
-
-## Layout do armazenamento (auditoria)
+## Estrutura do repositório
 
 ```
-calango-agro/
-  coleta/dt=2026-12-10/coleta.json            versão oficial (só coleta bem-sucedida)
-  coleta/dt=2026-12-10/carteira.csv           carteira exata usada no dia
-  coleta/dt=2026-12-10/execucoes/<run_id>/    toda execução, inclusive as que falharam
-  indenizacao/dt=2026-12-10/decisoes.json     decisão por apólice + parâmetros + versão da regra
-  indenizacao/dt=2026-12-10/decisoes.csv      mesma lista para o financeiro (;, UTF-8)
-  indenizacao/dt=2026-12-10/execucoes/<run_id>/
+├── carteira.csv              carteira de apólices fornecida (40 apólices, 20 municípios de MG)
+├── flows/
+│   ├── coleta.py             flow coleta-climatica (agendado 06:00 America/Sao_Paulo)
+│   └── indenizacao.py        flow indenizacao-diaria (disparado por evento)
+├── calango_agro/
+│   ├── carteira.py           leitura/validação da carteira, municípios únicos
+│   ├── clientes.py           clientes Open-Meteo e OpenWeatherMap (erros sem URL/chave)
+│   ├── regras.py             regras puras: suspeito, limiar de falha, decisão por apólice
+│   ├── armazenamento.py      gravação/leitura no armazenamento compartilhado (MinIO/S3)
+│   └── config.py             nomes de blocos, limiares, evento
+├── scripts/
+│   ├── deploy.py             script de deploy: setup + prefect deploy --all
+│   └── setup_prefect.py      work pool, Secret Block, blocos MinIO/S3, rate limit
+├── prefect.yaml              deployments, agendamento e trigger (automation)
+├── Dockerfile                imagem dos workers, com o código dos flows dentro
+├── docker-compose.yml        Prefect server + Postgres, MinIO, workers, serviço de setup
+├── tests/                    testes automatizados (pytest)
+└── evidencias.pdf            prints da execução
 ```
 
-`coleta.json` guarda, por município: status, motivo, chuva 30d, previsão 7d, as duas
-temperaturas, a série diária e a **resposta integral das duas APIs**, além do hash SHA-256
-da carteira e dos limiares usados. `decisoes.json` aponta para o `flow_run_id` da coleta que
-usou. Com isso dá pra responder a uma contestação com o dado exato do dia.
+## Como subir o ambiente e executar
 
-## Subir o ambiente
+Pré-requisitos: Docker Desktop e uma API key da OpenWeatherMap (plano free). Chave recém-criada
+pode levar até 2 horas para ser ativada.
 
 ```powershell
-copy .env.example .env          # troque as senhas
+# 1. Configuração (senhas do Postgres e do MinIO; a API key NÃO vai aqui)
+copy .env.example .env
+
+# 2. Sobe server + Postgres, MinIO (cria o bucket) e 2 workers
 docker compose up -d --build
-docker compose run --rm setup   # pede a API key da OWM (não aparece na tela)
+docker compose ps
+
+# 3. Deploy: cria work pool, Secret Block (pede a API key sem exibi-la),
+#    blocos de armazenamento, rate limit e registra os deployments
+docker compose run --rm setup
 ```
 
-O `setup` é idempotente. Ele cria o work pool, o rate limit, o Secret Block, os blocos
-MinIO/S3 e registra os dois deployments (`prefect deploy --all`). Para trocar a chave, rode
-de novo e responda `s`.
-
 - UI do Prefect: http://localhost:4200
-- Console do MinIO: http://localhost:9001 (credenciais do `.env`)
+- Console do MinIO: http://localhost:9001 (usuário e senha do `.env`)
 
-Rodar sem esperar as 06:00:
+A coleta roda sozinha todo dia às 06:00 (America/Sao_Paulo), e a indenização dispara sozinha
+quando a coleta termina com sucesso. Para executar na hora:
 
 ```powershell
 docker compose exec worker prefect deployment run "coleta-climatica/coleta-diaria"
 ```
 
-A indenização dispara sozinha ao fim da coleta. Para reprocessar a indenização de um dia que
-já tem coleta oficial:
+Outras operações:
 
 ```powershell
-docker compose exec worker prefect deployment run "indenizacao-diaria/indenizacao-diaria" -p data_referencia=2026-12-10
+# reprocessar a indenização de um dia que já tem coleta oficial
+docker compose exec worker prefect deployment run "indenizacao-diaria/indenizacao-diaria" -p data_referencia=2026-12-14
+
+# trocar a API key (responda "s" quando perguntar)
+docker compose run --rm setup
+
+# aplicar mudanças de código
+docker compose up -d --build worker; docker compose run --rm setup
+
+# parar / parar e apagar os dados
+docker compose down
+docker compose down -v
 ```
 
-Depois de alterar o código: `docker compose up -d --build worker` e `docker compose run --rm setup`.
-
-## Carteira
-
-A pipeline usa o `carteira.csv` fornecido, na raiz do projeto: 40 apólices em 20 municípios
-de MG. O arquivo vai para dentro da imagem dos workers, e o deployment o lê pelo parâmetro
-`caminho_carteira` (padrão `carteira.csv`). A cada coleta, uma cópia do arquivo e o hash
-SHA-256 dele são gravados junto com o resultado do dia. Cada município é identificado por
-município + UF.
-
-## Testes
+Testes automatizados (sem Docker, com HTTP simulado):
 
 ```powershell
-python -m venv .venv; .venv\Scripts\activate
+py -3.12 -m venv .venv; .venv\Scripts\activate
 pip install -r requirements-dev.txt
 pytest -q
 ```
 
-Os testes rodam com Prefect efêmero, HTTP simulado e um bloco `LocalFileSystem` no lugar do
-MinIO. Cobrem as regras (limites exatos de 3 °C, 20% e 1,2×), a coleta ponta a ponta, a
-derrubada com mais de 20% de falhas (sem evento e sem versão oficial), a indenização lendo a
-coleta gravada e a ausência da chave nos arquivos e nos logs do servidor.
+## Arquitetura
 
-## Decisões de projeto
+```
+                 06:00 America/Sao_Paulo (schedule do deployment)
+                          │
+┌─────────────────────────▼───────────────────────────────┐
+│ coleta-climatica                                         │
+│  carregar-carteira ─► 40 apólices ─► 20 municípios únicos│
+│  capturar-open-meteo.map(municípios)     ┐ paralelo,     │
+│  capturar-openweathermap.map(municípios) ┘ com retries   │
+│  consolidar: ok | suspeito (>3 °C) | falha               │
+│  persistir-coleta ─► MinIO coleta/dt=AAAA-MM-DD/         │
+│  > 20% de falhas? ─► raise ─► Failed (sem evento)        │
+│  emit_event calango.agro.coleta.concluida                │
+│             payload {"data_referencia": "AAAA-MM-DD"}    │
+└─────────────────────────┬───────────────────────────────┘
+                          │ Automation (trigger do deployment)
+┌─────────────────────────▼───────────────────────────────┐
+│ indenizacao-diaria (sem schedule)                        │
+│  carregar-coleta-oficial(data) ◄─ MinIO                  │
+│  decidir-apolices: indenização | alerta |                │
+│                    conferência manual | sem ação         │
+│  persistir-decisoes ─► MinIO indenizacao/dt=AAAA-MM-DD/  │
+└──────────────────────────────────────────────────────────┘
+```
 
-- **Coleta sempre de "hoje"**: as APIs devolvem temperatura atual e janelas relativas ao dia
-  corrente, então `data_referencia` diferente de hoje é recusada, para não rotular dado com a
-  data errada.
-- **Município com falha numa das fontes conta como falha**: sem as duas temperaturas não dá
-  pra validar o dado, e ele entra no cálculo dos 20%.
-- **Série com nulo ou incompleta = falha, sem retry**: protege contra o caso "estação com
-  defeito".
-- **Execução que falha também é gravada** (em `execucoes/`), mas não substitui a versão
-  oficial do dia.
+| Componente | Papel |
+|---|---|
+| `prefect-server` + `postgres` | orquestração, agendamento, automations, histórico de runs e logs |
+| `worker` (2 réplicas, work pool `calango-pool`, tipo process) | executa os flows; o código está na imagem |
+| `minio` (S3) | armazenamento compartilhado e versionado dos resultados diários; qualquer worker lê e grava |
+| Secret Block `owm-api-key` | API key da OpenWeatherMap, criptografada no server |
+| Blocos `calango-minio` / `calango-armazenamento` | credenciais e bucket do MinIO |
+| Global concurrency limit `openweathermap-api` | rate limit de 50 chamadas/min (o plano free aceita 60) |
+| Automation `indenizacao-diaria__automation_1` | escuta o evento da coleta e dispara a indenização passando só a data |
+
+Regras de decisão por apólice, aplicadas nesta ordem:
+
+1. Município suspeito, com falha ou ausente → **conferência manual** (sem indenização e sem alerta).
+2. `acumulado < limite` → **indenização** = `valor_segurado × fator`.
+3. `limite ≤ acumulado ≤ 1,2 × limite` e previsão 7 dias `< 5 mm` → **alerta**.
+4. Fora dessas faixas → sem ação.
+
+## Situação-problema: decisões e porquês
+
+### 1. Não termina a tempo (consultas em sequência; meta de 400 municípios)
+**Decisão:** uma task por município e por fonte, disparadas com `.map()` e executadas em
+paralelo pelo `ThreadPoolTaskRunner` do Prefect (16 simultâneas). A carteira é agrupada antes,
+então cada município é consultado uma única vez, mesmo com várias apólices. Um global
+concurrency limit com slot decay controla o ritmo da OpenWeatherMap.
+**Por quê:** o tempo total passa a depender do município mais lento, e não da soma de todos.
+Para chegar a 400 municípios basta aumentar o paralelismo ou os workers, sem reescrever código.
+O rate limit evita que o próprio paralelismo derrube a coleta com HTTP 429 no plano free.
+
+### 2. Um erro para tudo
+**Decisão:** cada município é isolado nas suas próprias tasks, com `retries=3` e backoff de
+5, 20 e 60 s com jitter. Erros definitivos (401, 404, dado inválido) não são repetidos. Um
+município que falha é registrado (log, artifact, `coleta.json`) e a coleta continua. As
+apólices dele vão para conferência manual. Se mais de 20% dos municípios falharem, a coleta
+termina com falha e a indenização não é disparada.
+**Por quê:** uma falha pontual não pode impedir os outros produtores de receberem a lista do
+dia. Já uma falha em massa indica problema sistêmico (API fora do ar, chave inválida), e
+calcular indenizações sobre uma coleta majoritariamente quebrada seria pior do que não calcular.
+
+### 3. Dados perdidos (notebook desligado)
+**Decisão:** o agendamento fica no Prefect server, em `cron 0 6 * * *` com timezone
+America/Sao_Paulo, e a execução fica nos workers em containers. O estado vive no Postgres e
+os dados no MinIO. Os workers são intercambiáveis (2 réplicas). Runs que não puderam ser
+executadas ficam como `Late` e rodam quando um worker volta.
+**Por quê:** nenhuma máquina individual é ponto único de falha. Se um worker cair, o outro
+assume, e a falta de coleta fica visível na UI em vez de passar despercebida.
+
+### 4. Pagamento indevido (estação com defeito registrou 0 mm)
+**Decisão:** duas fontes independentes. Se a temperatura atual divergir mais de 3 °C entre
+Open-Meteo e OpenWeatherMap, o município é marcado como suspeito e as apólices dele vão para
+conferência manual. Município com falha em qualquer fonte, ou com série de chuva incompleta
+ou com dias nulos, também vai para conferência manual. A indenização só é calculada a partir
+da coleta oficial, que é gravada apenas quando a coleta termina com sucesso.
+**Por quê:** a divergência entre as fontes é o sinal objetivo de dado não confiável. Na
+dúvida, o sistema não paga automaticamente: encaminha para um humano.
+
+### 5. Sem prova (contestação sem os dados usados no dia)
+**Decisão:** o resultado de cada dia é gravado no MinIO, particionado pela data
+(`dt=AAAA-MM-DD`), com versionamento do bucket. A coleta guarda, por município, a resposta
+integral das duas APIs, a série diária, as temperaturas, o status e o motivo. Guarda também
+a carteira exata usada (cópia e hash SHA-256) e os limiares aplicados. A indenização guarda a
+decisão de cada apólice com o motivo, a versão da regra e o `flow_run_id` da coleta usada.
+Toda execução, inclusive as que falham, fica em `execucoes/<flow_run_id>/`.
+**Por quê:** diante de uma contestação, dá pra mostrar o dado bruto recebido de cada fonte, a
+regra aplicada e o resultado, ligados por IDs de run do Prefect. Com o versionamento, um
+reprocessamento não apaga a versão anterior.
+
+### 6. Chave exposta (escrita no código, circulando por e-mail)
+**Decisão:** a API key fica num Secret Block (`owm-api-key`), criado pelo script de deploy
+via `getpass`, sem eco e sem arquivo. Ela é carregada dentro da task, no worker, e nunca vira
+parâmetro de task ou de flow. `raise_for_status()` não é usado, porque a mensagem dele traz a
+URL com a `appid`: o status é verificado manualmente e o erro sanitizado é levantado fora do
+`except`, sem encadear a exceção original. O logger do urllib3 fica em WARNING, e `.env` está
+no `.gitignore`.
+**Por quê:** a chave não aparece no código, no repositório, nos parâmetros nem nos logs, e um
+teste automatizado verifica isso. A chave antiga, que circulou por e-mail, deve ser
+considerada comprometida e revogada no painel da OpenWeatherMap.
+
+## Requisitos obrigatórios → implementação
+
+| Requisito | Implementação |
+|---|---|
+| Carteira `carteira.csv` | lida de `carteira.csv` (na imagem), validada em `calango_agro/carteira.py` |
+| Open-Meteo | `past_days=30`, `forecast_days=7`, `daily=precipitation_sum`, `current=temperature_2m` |
+| OpenWeatherMap | `/data/2.5/weather` com `units=metric` |
+| `@flow` e `@task` | `flows/coleta.py`, `flows/indenizacao.py` |
+| Paralelização pelo Prefect | `.map()` + `ThreadPoolTaskRunner`, sem threads escritas à mão |
+| Cada município uma única vez | `municipios_unicos()` antes do `.map()` |
+| Retries nas tasks de captura | `retries=3`, backoff com jitter, `retry_condition_fn` |
+| Pipelines desacoplados, dados pequenos | evento + Automation; payload só com `data_referencia` |
+| Resultado diário por data, acessível a qualquer worker | MinIO/S3 via bloco `S3Bucket`, prefixo `dt=AAAA-MM-DD` |
+| Variables ≤ 5.000 caracteres | nenhuma Variable carrega dados |
+| API key em Secret Block, sem vazamento | `owm-api-key`; erros sem URL; testado |
+| Coleta às 06:00 America/Sao_Paulo | `schedules` no `prefect.yaml` |
+| Indenização sem agendamento | só `triggers` |
+| Prefect 3.7.6 em Docker, Postgres, work pool | `docker-compose.yml` |
+| Código dos flows na imagem | `Dockerfile` (`COPY`) + `set_working_directory` no `prefect.yaml` |
+
+## Resultado gravado (auditoria)
+
+Bucket `calango-agro` no MinIO:
+
+```
+coleta/dt=2026-12-14/coleta.json              versão oficial do dia (só coleta bem-sucedida)
+coleta/dt=2026-12-14/carteira.csv             carteira exata usada
+coleta/dt=2026-12-14/execucoes/<run_id>/      cada execução, inclusive as que falharam
+indenizacao/dt=2026-12-14/decisoes.json       decisão por apólice + parâmetros + versão da regra
+indenizacao/dt=2026-12-14/decisoes.csv        lista para o financeiro (separador ;, UTF-8)
+indenizacao/dt=2026-12-14/execucoes/<run_id>/
+```
+
+## Decisões complementares
+
+- **A coleta é sempre de "hoje":** as APIs devolvem temperatura atual e janelas relativas ao
+  dia corrente, então uma `data_referencia` diferente de hoje é recusada.
+- **Gatilho por evento próprio:** o evento é o último passo da coleta e só é emitido depois
+  do teste dos 20% e da gravação oficial. A data de referência é calculada em tempo de
+  execução e não existe nos parâmetros da run, então o evento é o que permite levar a data
+  até a indenização.
+- **Valores monetários em `Decimal`,** arredondados em 2 casas (meio para cima).
+
+## Evidências
+
+`evidencias.pdf` reúne os prints da execução: serviços e workers online, Secret Block
+mascarado, agendamento com timezone, coleta paralela com suspeitos e falhas no log,
+Automation e indenização disparada por ela, coleta com falha sem indenização e o resultado
+gravado no MinIO.

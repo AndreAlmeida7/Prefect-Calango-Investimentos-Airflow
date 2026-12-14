@@ -3,7 +3,7 @@
 #
 #   cp .env.example .env            # ajuste as senhas
 #   docker compose up -d --build
-#   docker compose run --rm setup   # blocos, rate limit, work pool e deployments
+#   docker compose run --rm setup   # scripts/deploy.py: blocos, rate limit, work pool e deployments
 
 name: calango-agro
 
@@ -100,7 +100,7 @@ services:
     build: .
     image: calango-agro-worker:latest
     profiles: ["setup"]
-    command: sh -c "python scripts/setup_prefect.py && prefect --no-prompt deploy --all"
+    command: python scripts/deploy.py
     environment:
       <<: *prefect-env
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}

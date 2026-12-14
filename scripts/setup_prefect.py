@@ -7,7 +7,7 @@
 
 A chave da OWM é lida de OWM_API_KEY (se exportada no shell) ou pedida via
 getpass — nunca é impressa, gravada em arquivo ou passada como argumento.
-Uso: docker compose run --rm setup
+Chamado por scripts/deploy.py (docker compose run --rm setup).
 """
 
 from __future__ import annotations
