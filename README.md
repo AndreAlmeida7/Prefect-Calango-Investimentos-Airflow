@@ -18,14 +18,15 @@ desenhado para crescer de 20 para 400 municípios sem depender de uma única má
 │   ├── carteira.py           leitura/validação da carteira, municípios únicos
 │   ├── clientes.py           clientes Open-Meteo e OpenWeatherMap (erros sem URL/chave)
 │   ├── regras.py             regras puras: suspeito, limiar de falha, decisão por apólice
-│   ├── armazenamento.py      gravação/leitura no armazenamento compartilhado (MinIO/S3)
+│   ├── armazenamento.py      gravação/leitura no armazenamento compartilhado
 │   └── config.py             nomes de blocos, limiares, evento
 ├── scripts/
 │   ├── deploy.py             script de deploy: setup + prefect deploy --all
-│   └── setup_prefect.py      work pool, Secret Block, blocos MinIO/S3, rate limit
+│   └── setup_prefect.py      work pool, Secret Block, bloco de armazenamento, rate limit
 ├── prefect.yaml              deployments, agendamento e trigger (automation)
 ├── Dockerfile                imagem dos workers, com o código dos flows dentro
-├── docker-compose.yml        Prefect server + Postgres, MinIO, workers, serviço de setup
+├── docker-compose.yml        Prefect server + Postgres, workers, volume de auditoria, setup
+├── docker/nginx-auditoria.conf  navegação somente leitura dos resultados (porta 8080)
 ├── tests/                    testes automatizados (pytest)
 └── evidencias.pdf            prints da execução
 ```
@@ -36,10 +37,10 @@ Pré-requisitos: Docker Desktop e uma API key da OpenWeatherMap (plano free). Ch
 pode levar até 2 horas para ser ativada.
 
 ```powershell
-# 1. Configuração (senhas do Postgres e do MinIO; a API key NÃO vai aqui)
+# 1. Configuração (senha do Postgres; a API key NÃO vai aqui)
 copy .env.example .env
 
-# 2. Sobe server + Postgres, MinIO (cria o bucket) e 2 workers
+# 2. Sobe server + Postgres, 2 workers e o navegador de auditoria
 docker compose up -d --build
 docker compose ps
 
@@ -49,7 +50,7 @@ docker compose run --rm setup
 ```
 
 - UI do Prefect: http://localhost:4200
-- Console do MinIO: http://localhost:9001 (usuário e senha do `.env`)
+- Resultados gravados (somente leitura): http://localhost:8080
 
 A coleta roda sozinha todo dia às 06:00 (America/Sao_Paulo), e a indenização dispara sozinha
 quando a coleta termina com sucesso. Para executar na hora:
@@ -94,7 +95,7 @@ pytest -q
 │  capturar-open-meteo.map(municípios)     ┐ paralelo,     │
 │  capturar-openweathermap.map(municípios) ┘ com retries   │
 │  consolidar: ok | suspeito (>3 °C) | falha               │
-│  persistir-coleta ─► MinIO coleta/dt=AAAA-MM-DD/         │
+│  persistir-coleta ─► volume coleta/dt=AAAA-MM-DD/        │
 │  > 20% de falhas? ─► raise ─► Failed (sem evento)        │
 │  emit_event calango.agro.coleta.concluida                │
 │             payload {"data_referencia": "AAAA-MM-DD"}    │
@@ -102,10 +103,10 @@ pytest -q
                           │ Automation (trigger do deployment)
 ┌─────────────────────────▼───────────────────────────────┐
 │ indenizacao-diaria (sem schedule)                        │
-│  carregar-coleta-oficial(data) ◄─ MinIO                  │
+│  carregar-coleta-oficial(data) ◄─ volume compartilhado   │
 │  decidir-apolices: indenização | alerta |                │
 │                    conferência manual | sem ação         │
-│  persistir-decisoes ─► MinIO indenizacao/dt=AAAA-MM-DD/  │
+│  persistir-decisoes ─► volume indenizacao/dt=AAAA-MM-DD/ │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -113,9 +114,10 @@ pytest -q
 |---|---|
 | `prefect-server` + `postgres` | orquestração, agendamento, automations, histórico de runs e logs |
 | `worker` (2 réplicas, work pool `calango-pool`, tipo process) | executa os flows; o código está na imagem |
-| `minio` (S3) | armazenamento compartilhado e versionado dos resultados diários; qualquer worker lê e grava |
+| volume `calango-dados` (`/data/calango`) | armazenamento compartilhado dos resultados diários, montado em todos os workers: qualquer worker lê e grava |
+| `auditoria` (nginx, somente leitura) | navegação pelos arquivos gravados em http://localhost:8080 |
 | Secret Block `owm-api-key` | API key da OpenWeatherMap, criptografada no server |
-| Blocos `calango-minio` / `calango-armazenamento` | credenciais e bucket do MinIO |
+| Bloco `calango-armazenamento` (LocalFileSystem) | aponta para `/data/calango`; os flows só conhecem o nome do bloco |
 | Global concurrency limit `openweathermap-api` | rate limit de 50 chamadas/min (o plano free aceita 60) |
 | Automation `indenizacao-diaria__automation_1` | escuta o evento da coleta e dispara a indenização passando só a data |
 
@@ -150,7 +152,7 @@ calcular indenizações sobre uma coleta majoritariamente quebrada seria pior do
 ### 3. Dados perdidos (notebook desligado)
 **Decisão:** o agendamento fica no Prefect server, em `cron 0 6 * * *` com timezone
 America/Sao_Paulo, e a execução fica nos workers em containers. O estado vive no Postgres e
-os dados no MinIO. Os workers são intercambiáveis (2 réplicas). Runs que não puderam ser
+os dados no volume compartilhado. Os workers são intercambiáveis (2 réplicas). Runs que não puderam ser
 executadas ficam como `Late` e rodam quando um worker volta.
 **Por quê:** nenhuma máquina individual é ponto único de falha. Se um worker cair, o outro
 assume, e a falta de coleta fica visível na UI em vez de passar despercebida.
@@ -165,15 +167,15 @@ da coleta oficial, que é gravada apenas quando a coleta termina com sucesso.
 dúvida, o sistema não paga automaticamente: encaminha para um humano.
 
 ### 5. Sem prova (contestação sem os dados usados no dia)
-**Decisão:** o resultado de cada dia é gravado no MinIO, particionado pela data
-(`dt=AAAA-MM-DD`), com versionamento do bucket. A coleta guarda, por município, a resposta
+**Decisão:** o resultado de cada dia é gravado no armazenamento compartilhado, particionado
+pela data (`dt=AAAA-MM-DD`). A coleta guarda, por município, a resposta
 integral das duas APIs, a série diária, as temperaturas, o status e o motivo. Guarda também
 a carteira exata usada (cópia e hash SHA-256) e os limiares aplicados. A indenização guarda a
 decisão de cada apólice com o motivo, a versão da regra e o `flow_run_id` da coleta usada.
 Toda execução, inclusive as que falham, fica em `execucoes/<flow_run_id>/`.
 **Por quê:** diante de uma contestação, dá pra mostrar o dado bruto recebido de cada fonte, a
-regra aplicada e o resultado, ligados por IDs de run do Prefect. Com o versionamento, um
-reprocessamento não apaga a versão anterior.
+regra aplicada e o resultado, ligados por IDs de run do Prefect. Como cada execução tem a
+sua pasta, um reprocessamento não apaga o histórico.
 
 ### 6. Chave exposta (escrita no código, circulando por e-mail)
 **Decisão:** a API key fica num Secret Block (`owm-api-key`), criado pelo script de deploy
@@ -198,7 +200,7 @@ considerada comprometida e revogada no painel da OpenWeatherMap.
 | Cada município uma única vez | `municipios_unicos()` antes do `.map()` |
 | Retries nas tasks de captura | `retries=3`, backoff com jitter, `retry_condition_fn` |
 | Pipelines desacoplados, dados pequenos | evento + Automation; payload só com `data_referencia` |
-| Resultado diário por data, acessível a qualquer worker | MinIO/S3 via bloco `S3Bucket`, prefixo `dt=AAAA-MM-DD` |
+| Resultado diário por data, acessível a qualquer worker | bloco `LocalFileSystem` em volume montado em todos os workers, prefixo `dt=AAAA-MM-DD` |
 | Variables ≤ 5.000 caracteres | nenhuma Variable carrega dados |
 | API key em Secret Block, sem vazamento | `owm-api-key`; erros sem URL; testado |
 | Coleta às 06:00 America/Sao_Paulo | `schedules` no `prefect.yaml` |
@@ -208,7 +210,7 @@ considerada comprometida e revogada no painel da OpenWeatherMap.
 
 ## Resultado gravado (auditoria)
 
-Bucket `calango-agro` no MinIO:
+Volume `calango-dados`, montado em `/data/calango` nos workers e navegável em http://localhost:8080:
 
 ```
 coleta/dt=2026-12-14/coleta.json              versão oficial do dia (só coleta bem-sucedida)
@@ -227,6 +229,10 @@ indenizacao/dt=2026-12-14/execucoes/<run_id>/
   do teste dos 20% e da gravação oficial. A data de referência é calculada em tempo de
   execução e não existe nos parâmetros da run, então o evento é o que permite levar a data
   até a indenização.
+- **Armazenamento em volume compartilhado + bloco do Prefect:** os flows gravam e leem pelo
+  nome do bloco (`CALANGO_STORAGE_BLOCK`). No lab é um `LocalFileSystem` num volume Docker
+  montado em todos os workers. Em produção com vários hosts, basta trocar o bloco por um
+  `S3Bucket`, `GCSBucket` ou `AzureBlobStorage`, sem alterar o código.
 - **Valores monetários em `Decimal`,** arredondados em 2 casas (meio para cima).
 
 ## Evidências
@@ -234,4 +240,4 @@ indenizacao/dt=2026-12-14/execucoes/<run_id>/
 `evidencias.pdf` reúne os prints da execução: serviços e workers online, Secret Block
 mascarado, agendamento com timezone, coleta paralela com suspeitos e falhas no log,
 Automation e indenização disparada por ela, coleta com falha sem indenização e o resultado
-gravado no MinIO.
+gravado no volume de auditoria.

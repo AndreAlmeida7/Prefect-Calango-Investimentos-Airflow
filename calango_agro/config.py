@@ -12,10 +12,11 @@ TZ = ZoneInfo("America/Sao_Paulo")
 
 # Blocos do Prefect (criados por scripts/setup_prefect.py)
 BLOCO_OWM_API_KEY = os.getenv("CALANGO_OWM_SECRET_BLOCK", "owm-api-key")
-# Formato "<tipo-do-bloco>/<nome>": qualquer bloco WritableFileSystem serve
-# (s3-bucket em produção/lab, local-file-system nos testes).
+# Formato "<tipo-do-bloco>/<nome>": qualquer bloco WritableFileSystem serve.
+# Lab: local-file-system num volume Docker compartilhado pelos workers.
+# Produção multi-host: trocar por s3-bucket/gcs-bucket/azure-blob sem mudar código.
 BLOCO_ARMAZENAMENTO = os.getenv(
-    "CALANGO_STORAGE_BLOCK", "s3-bucket/calango-armazenamento"
+    "CALANGO_STORAGE_BLOCK", "local-file-system/calango-armazenamento"
 )
 
 # Global concurrency limit com slot decay (rate limit da OpenWeatherMap)

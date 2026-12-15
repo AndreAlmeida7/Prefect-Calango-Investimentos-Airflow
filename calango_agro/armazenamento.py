@@ -1,7 +1,10 @@
 """Persistência do resultado diário, acessível a qualquer worker.
 
-Usa um bloco WritableFileSystem do Prefect (S3Bucket apontando para o MinIO no
-lab). Layout, particionado pela data de referência:
+Usa um bloco WritableFileSystem do Prefect, escolhido por nome em
+CALANGO_STORAGE_BLOCK. No lab é um LocalFileSystem em /data/calango, volume
+Docker montado em todos os workers. Em produção com vários hosts, basta apontar
+para um bloco S3Bucket/GCS/Azure: o código não muda. Layout, particionado pela
+data de referência:
 
     coleta/dt=AAAA-MM-DD/coleta.json                       versão oficial (só sucesso)
     coleta/dt=AAAA-MM-DD/carteira.csv                      carteira usada no dia
@@ -9,8 +12,8 @@ lab). Layout, particionado pela data de referência:
     indenizacao/dt=AAAA-MM-DD/decisoes.json|.csv           decisão por apólice
     indenizacao/dt=AAAA-MM-DD/execucoes/<flow_run_id>/...
 
-O bucket tem versionamento habilitado: reprocessar um dia não apaga a versão
-anterior do objeto.
+Cada execução grava sua própria pasta em execucoes/<flow_run_id>/, que nunca é
+sobrescrita: reprocessar um dia atualiza a versão oficial, mas o histórico fica.
 """
 
 from __future__ import annotations
@@ -42,7 +45,7 @@ def gravar_bytes(caminho: str, conteudo: bytes) -> str:
 def ler_bytes(caminho: str) -> bytes:
     try:
         return _bloco().read_path(caminho)
-    except Exception as exc:  # S3: ClientError NoSuchKey; local: ValueError
+    except Exception as exc:  # local: FileNotFoundError/ValueError; S3: ClientError
         raise FileNotFoundError(f"objeto não encontrado no armazenamento: {caminho} ({type(exc).__name__})") from None
 
 

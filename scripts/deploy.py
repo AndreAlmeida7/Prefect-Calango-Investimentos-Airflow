@@ -1,6 +1,6 @@
 """Script de deploy da Calango Agro.
 
-1. Provisiona o Prefect (work pool, rate limit, Secret Block, blocos MinIO/S3)
+1. Provisiona o Prefect (work pool, rate limit, Secret Block, bloco de armazenamento)
    via scripts/setup_prefect.py.
 2. Registra os deployments declarados no prefect.yaml (coleta agendada às 06:00
    America/Sao_Paulo e indenização disparada por evento).

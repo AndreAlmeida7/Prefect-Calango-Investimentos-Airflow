@@ -2,7 +2,7 @@
 
   - work pool `calango-pool` (process)
   - Secret Block `owm-api-key` com a chave da OpenWeatherMap
-  - MinIOCredentials `calango-minio` + S3Bucket `calango-armazenamento`
+  - LocalFileSystem `calango-armazenamento` no volume compartilhado /data/calango
   - Global concurrency limit `openweathermap-api` com slot decay (rate limit)
 
 A chave da OWM é lida de OWM_API_KEY (se exportada no shell) ou pedida via
@@ -24,14 +24,14 @@ from prefect.client.schemas.actions import (
     WorkPoolCreate,
 )
 from prefect.exceptions import ObjectAlreadyExists, ObjectNotFound
-from prefect_aws import AwsClientParameters, MinIOCredentials, S3Bucket
+from prefect.filesystems import LocalFileSystem
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from calango_agro.config import BLOCO_ARMAZENAMENTO, BLOCO_OWM_API_KEY, RATE_LIMIT_OWM  # noqa: E402
 
 WORK_POOL = os.getenv("CALANGO_WORK_POOL", "calango-pool")
-BUCKET = os.getenv("CALANGO_BUCKET", "calango-agro")
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
+# Volume Docker montado em todos os workers (docker-compose.yml)
+DIRETORIO_DADOS = os.getenv("CALANGO_DATA_DIR", "/data/calango")
 # Plano free da OWM: 60 chamadas/min. Margem: 50 slots, devolvidos a 50/60 por segundo.
 OWM_LIMITE = int(os.getenv("OWM_RATE_LIMIT_POR_MINUTO", "50"))
 
@@ -63,18 +63,9 @@ def segredo_owm() -> None:
 
 
 def armazenamento() -> None:
-    usuario = os.environ["MINIO_ROOT_USER"]
-    senha = os.environ["MINIO_ROOT_PASSWORD"]
-    credenciais = MinIOCredentials(
-        minio_root_user=usuario,
-        minio_root_password=senha,
-        region_name="us-east-1",
-        aws_client_parameters=AwsClientParameters(endpoint_url=MINIO_ENDPOINT),
-    )
-    credenciais.save("calango-minio", overwrite=True)
     nome = BLOCO_ARMAZENAMENTO.split("/", 1)[1]
-    S3Bucket(bucket_name=BUCKET, credentials=credenciais).save(nome, overwrite=True)
-    print(f"[ok] S3Bucket '{nome}' -> {MINIO_ENDPOINT}/{BUCKET}")
+    LocalFileSystem(basepath=DIRETORIO_DADOS).save(nome, overwrite=True)
+    print(f"[ok] LocalFileSystem '{nome}' -> {DIRETORIO_DADOS} (volume calango-dados)")
 
 
 def rate_limit_owm(client) -> None:
