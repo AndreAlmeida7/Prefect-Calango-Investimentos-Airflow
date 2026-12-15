@@ -69,7 +69,13 @@ services:
     image: nginx:1.27-alpine
     restart: unless-stopped
     volumes:
-      - calango-dados:/usr/share/nginx/html:ro
+      # nocopy: não copia o index.html padrão do nginx para dentro do volume
+      - type: volume
+        source: calango-dados
+        target: /srv/auditoria
+        read_only: true
+        volume:
+          nocopy: true
       - ./docker/nginx-auditoria.conf:/etc/nginx/conf.d/default.conf:ro
     ports:
       - "8080:80"
